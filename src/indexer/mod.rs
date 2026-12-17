@@ -15762,6 +15762,20 @@ fn source_observations_after_scan(
         return None;
     }
     let mut dependencies = Vec::new();
+    let explicit_paths = crate::connectors::source_dependencies::dependency_paths_for(
+        &source.provider_slug,
+        &source.source_path,
+    );
+    for path in &explicit_paths {
+        if source.fs_metadata_changed() {
+            return None;
+        }
+        let observation = source_file_observation(path)?;
+        if dependencies_before.get(path) != Some(&observation) {
+            return None;
+        }
+        dependencies.push(observation);
+    }
     if source_folder_is_dependency(source) {
         let parent = source_parent_observation(source)?;
         if Some(&parent) != parent_before {
@@ -15777,7 +15791,9 @@ fn source_observations_after_scan(
         if dependencies_before.get(&sidecar.source_path) != Some(&observation) {
             return None;
         }
-        dependencies.push(observation);
+        if !explicit_paths.contains(&sidecar.source_path) {
+            dependencies.push(observation);
+        }
     }
     Some((primary, dependencies))
 }
@@ -15993,13 +16009,22 @@ fn scan_with_durable_source_boundaries(
     let dependencies_before = if crate::connectors::source_dependencies::source_dependency_policy(
         sender.borrow().connector_name,
     )
-    .observes_parent_directory()
+    .requires_dependency_capture()
     {
+        let discovered = connector.discover_source_files(&ctx)?;
+        let probe_paths = discovered
+            .iter()
+            .flat_map(|source| {
+                std::iter::once(source.source_path.clone()).chain(
+                    crate::connectors::source_dependencies::dependency_paths_for(
+                        &source.provider_slug,
+                        &source.source_path,
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
         crate::connectors::source_dependencies::observation::DependencyObservations::capture(
-            connector
-                .discover_source_files(&ctx)?
-                .into_iter()
-                .map(|source| source.source_path),
+            probe_paths,
         )
     } else {
         Default::default()
