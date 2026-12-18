@@ -18002,10 +18002,11 @@ fn run_streaming_consumer(
                 }
                 let prefix = match (|| -> Result<_> {
                     let prefix = revalidate_prefix_observation(&mut completion.observation)?;
-                    if let Some(prefix) = &prefix {
-                        for conversation in &mut conversations {
+                    for conversation in &mut conversations {
+                        if let Some(prefix) = &prefix {
                             align_source_prefix_metadata(conversation, prefix)?;
                         }
+                        resolve_omp_project_fork(storage, conversation)?;
                     }
                     Ok(prefix)
                 })() {
@@ -19700,6 +19701,119 @@ pub fn run_index(
     event_channel: Option<(Sender<IndexerEvent>, Receiver<IndexerEvent>)>,
 ) -> Result<()> {
     run_index_inner(opts, event_channel, None, None, false)
+}
+
+/// Preview from the live parsers, without entering the index owner. Even
+/// starting an ordinary scan can repair the DB, sync sources, capture raw
+/// files and publish checkpoints before the first conversation is persisted.
+pub(crate) fn preview_source_reconciliation(
+    db_path: &Path,
+    data_dir: &Path,
+    watch_once: Option<&[PathBuf]>,
+) -> Result<Vec<crate::storage::sqlite::SourceReconciliationPreview>> {
+    let storage = FrankenStorage::open_strict_readonly(db_path)?;
+    let additional: Vec<_> = build_scan_roots(Some(&storage), data_dir)
+        .into_iter()
+        .filter(|root| !(root.origin.source_id == LOCAL_SOURCE_ID && root.path == data_dir))
+        .collect();
+    let selected = LocalSourceClaims::default();
+    let targets = watch_once.map(|paths| {
+        selected.claim_all(paths.iter().map(PathBuf::as_path));
+        classify_paths(paths.to_vec(), &build_watch_roots(additional.clone()), true)
+    });
+    let active = ActiveSessionSourceFilter::new(false);
+    let mut sources = Vec::new();
+    for (name, factory) in configured_connector_factories() {
+        let slug = crate::connectors::archive_provider_slug(name);
+        if crate::connectors::codex::StablePrefixProvider::from_slug(slug).is_none() {
+            continue;
+        }
+        let connector = factory();
+        let detection = connector.detect();
+        let defaults = LocalSourceClaims::default();
+        defaults.claim_all(
+            detection
+                .root_paths
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([data_dir]),
+        );
+        let mut scans = Vec::new();
+        if let Some(targets) = &targets {
+            for (kind, root, ..) in targets {
+                if kind.slug() == name {
+                    scans.push(Some(root));
+                }
+            }
+        } else {
+            if detection.detected {
+                scans.push(None);
+            }
+            scans.extend(
+                additional
+                    .iter()
+                    .filter(|root| mirrored_root_may_hold(name, root))
+                    .map(Some),
+            );
+        }
+        for root in scans {
+            let local = Origin::local();
+            let origin = root.map_or(&local, |root| &root.origin);
+            let ctx = match root {
+                Some(root) => ScanContext::with_roots(
+                    explicit_scan_data_dir(name, &root.path, data_dir),
+                    vec![root.clone()],
+                    None,
+                ),
+                None => ScanContext::local_default(data_dir.to_path_buf(), None),
+            };
+            let in_scope = |path: &Path| {
+                (watch_once.is_none() || selected.owns(path))
+                    && !(origin.kind == SourceKind::Local
+                        && origin.source_id != LOCAL_SOURCE_ID
+                        && defaults.owns(path))
+                    && !should_skip_excluded_source(path)
+            };
+            let mut should_scan = |source: &DiscoveredSourceFile| {
+                in_scope(&source.source_path)
+                    && !defer_advisory_locked_source(&active, source)
+                    && !should_skip_active_session_source_before_parse(
+                        &active,
+                        origin.kind,
+                        &source.source_path,
+                        name,
+                    )
+            };
+            let mut hooks = franken_agent_detection::connectors::SourceScanHooks {
+                should_scan_source: Some(&mut should_scan),
+                on_source_complete: None,
+            };
+            connector.scan_with_source_boundaries(&ctx, &mut hooks, &mut |mut conv| {
+                if !in_scope(&conv.source_path)
+                    || should_skip_active_session_source(&active, origin.kind, &conv.source_path)
+                    || should_skip_subagent(&conv)
+                {
+                    return Ok(());
+                }
+                prepare_conversation_metadata_for_ingest(name, origin, root, &mut conv);
+                let batch = std::slice::from_ref(&conv);
+                let keep = persist::preflight_conversation_retention(&storage, batch)?;
+                if keep.first() == Some(&true)
+                    && let Some(preview) =
+                        storage.preview_source_reconciliation(&persist::map_to_internal(&conv))?
+                {
+                    sources.push(preview);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    sources.sort_by(|a, b| {
+        (&a.source_path, a.conversation_id).cmp(&(&b.source_path, b.conversation_id))
+    });
+    sources
+        .dedup_by(|a, b| a.source_path == b.source_path && a.conversation_id == b.conversation_id);
+    Ok(sources)
 }
 
 /// Preserve the existing explicit `cass index` admission for automatic raw
@@ -33019,6 +33133,54 @@ fn ingest_batch_with_semantic_delta(
     Ok(batch_outcome)
 }
 
+/// Choose a key for the entire validated OMP source before retention,
+/// persistence slicing, raw-mirror links and lexical projection can diverge.
+fn resolve_omp_project_fork(
+    storage: &FrankenStorage,
+    conversation: &mut NormalizedConversation,
+) -> Result<()> {
+    use std::borrow::Cow;
+    if conversation.agent_slug != "omp" {
+        return Ok(());
+    }
+    let Some(native) = conversation.external_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(project) = crate::connectors::omp::session_project(&conversation.source_path) else {
+        return Ok(());
+    };
+    if native.is_empty()
+        || conversation
+            .metadata
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            != Some(native)
+    {
+        return Ok(());
+    }
+    let (source, _) = persist::extract_provenance(&conversation.metadata);
+    let redact = redact_secrets::redaction_enabled();
+    let messages = conversation.messages.iter().map(|message| {
+        let text = if redact {
+            Cow::Owned(redact_secrets::redact_content(&message.content))
+        } else {
+            Cow::Borrowed(message.content.as_str())
+        };
+        (message.idx, text)
+    });
+    if let Some(fork) = storage.omp_project_fork_id(
+        &source,
+        native,
+        &project,
+        &conversation.source_path,
+        messages,
+    )? {
+        conversation.external_id = Some(fork);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct WatchCodexPreflightOutcome {
     deferred_conversations: usize,
@@ -33045,6 +33207,7 @@ fn preflight_watch_codex_sources(
         }
         if ledger.may_publish_source(&conversation.source_path) {
             ledger.align_prefix_metadata(conversation)?;
+            resolve_omp_project_fork(storage, conversation)?;
         }
     }
     if !conversations.iter().any(|conv| conv.agent_slug == "codex") {
@@ -35986,9 +36149,17 @@ impl WatchConversationBatches {
     ) -> Result<Vec<NormalizedConversation>> {
         let mut batch = Vec::new();
         let mut retained_bytes = 0usize;
+        let mut omp_ids = HashSet::new();
         while let Some(next) = self.entries.peek() {
+            // Resolve a copied OMP session against the previous project's
+            // committed rows, even when both arrive in the first watch scan.
             if !batch.is_empty()
                 && (batch.len() >= self.count_limit
+                    || next
+                        .key
+                        .external_id
+                        .as_ref()
+                        .is_some_and(|id| omp_ids.contains(id))
                     || retained_bytes.saturating_add(next.retained_bytes) > self.memory_limit)
             {
                 break;
@@ -36020,6 +36191,11 @@ impl WatchConversationBatches {
             };
             for path in &entry.non_utf8_paths {
                 path.restore(&mut conversation);
+            }
+            if conversation.agent_slug == "omp"
+                && let Some(id) = entry.key.external_id
+            {
+                omp_ids.insert(id);
             }
             retained_bytes = retained_bytes
                 .saturating_add(conversation_batch_footprint(&conversation).retained_bytes);
@@ -84339,6 +84515,35 @@ c.close()
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn gh592_watch_spool_commits_before_reusing_an_omp_id() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for limit in [2, 8] {
+            let mut spool = WatchConversationSpool::new(temp.path(), limit);
+            for (n, native) in [(2, "copied"), (0, "copied"), (1, "distinct")] {
+                let mut conversation = watch_spool_fixture(n, 1, 40);
+                conversation.agent_slug = "omp".into();
+                conversation.external_id = Some(native.into());
+                spool.push(conversation, None)?;
+            }
+            let mut batches = spool.into_sorted_batches()?;
+            anyhow::ensure!(batches.file.is_some() == (limit == 2));
+            let initial = batches.next_batch(None)?;
+            let copy = batches.next_batch(None)?;
+            let ([first, other], [second]) = (initial.as_slice(), copy.as_slice()) else {
+                anyhow::bail!("expected the repeated OMP session to start a new batch");
+            };
+            anyhow::ensure!(first.external_id == second.external_id);
+            anyhow::ensure!(first.external_id != other.external_id);
+            anyhow::ensure!(first.source_path != second.source_path);
+            anyhow::ensure!(
+                first.started_at < other.started_at && other.started_at < second.started_at
+            );
+            anyhow::ensure!(batches.next_batch(None)?.is_empty());
+        }
+        Ok(())
     }
 
     #[test]
